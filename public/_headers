@@ -1,5 +1,5 @@
 /*
-  Content-Security-Policy: frame-ancestors 'self' https://ggarena.atavius.org http://localhost:8787 http://127.0.0.1:8787
+  Content-Security-Policy: frame-ancestors 'self' https://ggarena.atavius.org https://dev.ggarena.atavius.org http://localhost:8787 http://127.0.0.1:8787
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(), microphone=(), geolocation=()

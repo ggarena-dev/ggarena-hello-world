@@ -1,479 +1,360 @@
-export interface Fetcher {
-  fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
-}
-
-export type SimulationMode = "local" | "external";
-
-export interface Env {
-  ASSETS: Fetcher;
-  SIMULATION_MODE?: SimulationMode;
+interface Env {
+  ASSETS: { fetch: (request: Request) => Promise<Response> };
+  SIMULATION_MODE?: string;
   GGARENA_API_BASE_URL?: string;
   GGARENA_GAME_ID?: string;
   GGARENA_API_KEY?: string;
   DEV_TARGET_USER_ID?: string;
+  LOG_LEVEL?: string;
 }
 
-type CallerAuth =
-  | { type: "player_jwt"; token: string }
-  | { type: "dev_fallback"; targetUserId: string };
-
-const DEFAULT_SIMULATOR_WALLET_CENTS = 10_000; // $100.00
+type AuthMode = "Bearer JWT" | "X-API-Key";
 
 function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json; charset=utf-8" },
+    headers: { "Content-Type": "application/json" },
   });
 }
 
-function isLocalhost(hostname: string): boolean {
-  return (
-    hostname === "localhost" ||
-    hostname === "127.0.0.1" ||
-    hostname === "::1"
-  );
-}
-
-function resolveCallerAuth(
-  request: Request,
-  env: Env,
-  url: URL
-): CallerAuth | null {
-  const authHeader = request.headers.get("Authorization")?.trim() ?? "";
+function getBearerToken(request: Request): string | null {
+  const authHeader = request.headers.get("Authorization")?.trim() || "";
   if (authHeader.toLowerCase().startsWith("bearer ")) {
     const token = authHeader.slice(7).trim();
-    if (token) {
-      return { type: "player_jwt", token };
-    }
+    return token || null;
   }
-
-  if (
-    (isLocalhost(url.hostname) || url.protocol === "http:") &&
-    env.DEV_TARGET_USER_ID?.trim()
-  ) {
-    return {
-      type: "dev_fallback",
-      targetUserId: env.DEV_TARGET_USER_ID.trim(),
-    };
-  }
-
   return null;
 }
 
-function getRequiredExternalConfig(env: Env):
-  | { ok: true; baseUrl: string; gameId: string; apiKey: string }
-  | { ok: false; error: string } {
-  if (env.SIMULATION_MODE !== "external") {
-    return { ok: false, error: "External mode is not enabled" };
-  }
-  const baseUrl = env.GGARENA_API_BASE_URL?.trim().replace(/\/+$/, "");
-  const gameId = env.GGARENA_GAME_ID?.trim();
-  const apiKey = env.GGARENA_API_KEY?.trim();
-
-  if (!baseUrl || !gameId || !apiKey) {
-    return {
-      ok: false,
-      error:
-        "Missing required GG Arena configuration (GGARENA_API_BASE_URL, GGARENA_GAME_ID, or GGARENA_API_KEY)",
-    };
-  }
-
-  return { ok: true, baseUrl, gameId, apiKey };
+function isLocalHost(request: Request): boolean {
+  const hostname = new URL(request.url).hostname;
+  return hostname === "localhost" || hostname === "127.0.0.1";
 }
 
-function appendQuery(
-  path: string,
-  params: Record<string, string | undefined>
-): string {
-  const sp = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) {
-    if (v !== undefined && v !== "") {
-      sp.set(k, v);
+async function callUpstream(
+  env: Env,
+  options: {
+    method: string;
+    upstreamPath: string;
+    authMode: AuthMode;
+    bearerToken?: string | null;
+    idempotencyKey?: string | null;
+    body?: Record<string, unknown>;
+    query?: Record<string, string | undefined>;
+  }
+): Promise<Response> {
+  const baseUrl = (env.GGARENA_API_BASE_URL || "").replace(/\/+$/, "");
+  const gameId = (env.GGARENA_GAME_ID || "").trim();
+
+  if (!baseUrl || !gameId) {
+    return jsonResponse(
+      {
+        ok: false,
+        status: 500,
+        upstream: {
+          method: options.method,
+          path: options.upstreamPath,
+          authMode: options.authMode,
+        },
+        data: {
+          error: "MISSING_CONFIG",
+          message:
+            "Set GGARENA_API_BASE_URL and GGARENA_GAME_ID in wrangler.toml or .dev.vars. Create a game in the GG Arena Developer Dashboard to obtain your game ID and API key.",
+        },
+      },
+      500
+    );
+  }
+
+  const fullPath = `/api/v1/game/${encodeURIComponent(gameId)}${options.upstreamPath}`;
+  const url = new URL(`${baseUrl}${fullPath}`);
+  if (options.query) {
+    for (const [k, v] of Object.entries(options.query)) {
+      if (v !== undefined && v !== "") {
+        url.searchParams.set(k, v);
+      }
     }
   }
-  const qs = sp.toString();
-  if (!qs) return path;
-  return path.includes("?") ? `${path}&${qs}` : `${path}?${qs}`;
-}
 
-interface GgFetchOptions {
-  method?: "GET" | "POST";
-  auth: CallerAuth | { type: "developer_api_key" };
-  idempotencyKey?: string;
-  body?: Record<string, unknown>;
-}
-
-async function ggFetch<T = Record<string, unknown>>(
-  cfg: { baseUrl: string; gameId: string; apiKey: string },
-  path: string,
-  opts: GgFetchOptions
-): Promise<{ ok: boolean; status: number; data: T }> {
-  const method = opts.method ?? "GET";
   const headers: Record<string, string> = {
     Accept: "application/json",
   };
 
-  if (opts.auth.type === "player_jwt") {
-    headers["Authorization"] = `Bearer ${opts.auth.token}`;
+  if (options.authMode === "Bearer JWT") {
+    if (!options.bearerToken) {
+      return jsonResponse(
+        {
+          ok: false,
+          status: 401,
+          upstream: {
+            method: options.method,
+            path: fullPath,
+            authMode: options.authMode,
+          },
+          data: {
+            error: "MISSING_PLAYER_JWT",
+            message:
+              "No Player Session JWT found. Launch inside GG Arena (/play/<slug>) or set DEV_TARGET_USER_ID in .dev.vars for local testing.",
+          },
+        },
+        401
+      );
+    }
+    headers["Authorization"] = `Bearer ${options.bearerToken}`;
   } else {
-    headers["X-API-Key"] = cfg.apiKey;
+    const apiKey = (env.GGARENA_API_KEY || "").trim();
+    if (!apiKey) {
+      return jsonResponse(
+        {
+          ok: false,
+          status: 500,
+          upstream: {
+            method: options.method,
+            path: fullPath,
+            authMode: options.authMode,
+          },
+          data: {
+            error: "MISSING_API_KEY",
+            message:
+              "Set GGARENA_API_KEY via .dev.vars (local) or `wrangler secret put GGARENA_API_KEY` (prod).",
+          },
+        },
+        500
+      );
+    }
+    headers["X-API-Key"] = apiKey;
   }
 
-  if (opts.idempotencyKey) {
-    headers["Idempotency-Key"] = opts.idempotencyKey;
+  if (options.idempotencyKey) {
+    headers["Idempotency-Key"] = options.idempotencyKey;
   }
 
   let bodyStr: string | undefined;
-  if (opts.body !== undefined) {
+  if (options.body !== undefined) {
     headers["Content-Type"] = "application/json";
-    bodyStr = JSON.stringify(opts.body);
+    bodyStr = JSON.stringify(options.body);
   }
 
-  const targetUrl = `${cfg.baseUrl}/api/v1/game/${encodeURIComponent(cfg.gameId)}${path}`;
-
-  let res = await fetch(targetUrl, { method, headers, body: bodyStr });
-  let text = await res.text();
-
-  if (res.status === 503 && text.includes("Your worker restarted mid-request")) {
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    res = await fetch(targetUrl, { method, headers, body: bodyStr });
-    text = await res.text();
-  }
-
-  let data: unknown = {};
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = { error: text };
-    }
-  }
-
-  return { ok: res.ok, status: res.status, data: data as T };
-}
-
-function isSameUtcDay(isoString: unknown): boolean {
-  if (typeof isoString !== "string") return true;
-  const date = new Date(isoString);
-  if (Number.isNaN(date.getTime())) return true;
-  const now = new Date();
-  return (
-    date.getUTCFullYear() === now.getUTCFullYear() &&
-    date.getUTCMonth() === now.getUTCMonth() &&
-    date.getUTCDate() === now.getUTCDate()
-  );
-}
-
-async function handleInit(
-  request: Request,
-  cfg: { baseUrl: string; gameId: string; apiKey: string },
-  auth: CallerAuth
-): Promise<Response> {
-  let body: { simulationId?: unknown; reset?: unknown } = {};
-  try {
-    const text = await request.text();
-    if (text.trim()) {
-      body = JSON.parse(text) as { simulationId?: unknown; reset?: unknown };
-    }
-  } catch {
-    return jsonResponse({ error: "Invalid JSON body" }, 400);
-  }
-
-  const targetUserId =
-    auth.type === "dev_fallback" ? auth.targetUserId : undefined;
-  let simulationId =
-    typeof body.simulationId === "string" && body.simulationId.trim()
-      ? body.simulationId.trim()
-      : undefined;
-
-  if (!simulationId || body.reset === true) {
-    const idempotencyKey = crypto.randomUUID();
-    const createBody: Record<string, unknown> = {
-      tagGroups: [{ name: "GROUP", tags: ["ALL"] }],
-      peoplePerBucket: 10,
-      noiseSigma: 0.2,
-      responseProb: 0.7,
-      responseDecay: 0.9,
-    };
-    if (targetUserId) {
-      createBody.targetUserId = targetUserId;
-    }
-
-    const sessionRes = await ggFetch<{
-      simulationId: string;
-      userId: string;
-      walletBalanceCents?: number;
-    }>(cfg, "/simulation/sessions", {
-      method: "POST",
-      auth,
-      idempotencyKey,
-      body: createBody,
-    });
-
-    if (!sessionRes.ok) {
-      return jsonResponse(sessionRes.data, sessionRes.status);
-    }
-
-    simulationId = sessionRes.data.simulationId;
-
-    // Fund starting wallet in simulator mode if empty
-    if ((sessionRes.data.walletBalanceCents ?? 0) <= 0) {
-      const grantRes = await ggFetch<{ balanceAfterCents: number }>(
-        cfg,
-        "/wallets/grants",
-        {
-          method: "POST",
-          auth: { type: "developer_api_key" },
-          idempotencyKey: `${idempotencyKey}-starting-wallet`,
-          body: {
-            targetUserId: sessionRes.data.userId,
-            simulationId,
-            amountCents: DEFAULT_SIMULATOR_WALLET_CENTS,
-            reason: "starting_wallet",
-          },
-        }
-      );
-
-      if (!grantRes.ok) {
-        return jsonResponse(grantRes.data, grantRes.status);
-      }
-    }
-  }
-
-  const simParam = simulationId;
-
-  const [walletRes, transfersRes, responsesRes] = await Promise.all([
-    ggFetch<{ walletBalanceCents?: number }>(
-      cfg,
-      appendQuery("/wallets/me", {
-        simulationId: simParam,
-        targetUserId,
-        limit: "1",
-      }),
-      { method: "GET", auth }
-    ),
-    ggFetch<{ transfers?: Array<{ amountCents?: number; createdAt?: string }> }>(
-      cfg,
-      appendQuery("/transfers", {
-        simulationId: simParam,
-        targetUserId,
-        limit: "100",
-      }),
-      { method: "GET", auth }
-    ),
-    ggFetch<{ responses?: unknown[] }>(
-      cfg,
-      appendQuery("/responses", {
-        simulationId: simParam,
-        targetUserId,
-        limit: "100",
-      }),
-      { method: "GET", auth }
-    ),
-  ]);
-
-  if (!walletRes.ok) return jsonResponse(walletRes.data, walletRes.status);
-  if (!transfersRes.ok) return jsonResponse(transfersRes.data, transfersRes.status);
-  if (!responsesRes.ok) return jsonResponse(responsesRes.data, responsesRes.status);
-
-  const transfers = Array.isArray(transfersRes.data.transfers)
-    ? transfersRes.data.transfers
-    : [];
-  const spentCents = transfers.reduce((sum, t) => {
-    const include = Boolean(simParam) || isSameUtcDay(t.createdAt);
-    const amtCents =
-      typeof t.amountCents === "number" && Number.isFinite(t.amountCents)
-        ? t.amountCents
-        : 0;
-    return include ? sum + amtCents : sum;
-  }, 0);
-
-  const remainingCents = Math.max(
-    0,
-    Math.round(walletRes.data.walletBalanceCents ?? 0)
-  );
-  const dailyGoalCents = spentCents + remainingCents;
-
-  return jsonResponse({
-    simulationId: simParam ?? null,
-    dailyGoalCents,
-    spentCents,
-    remainingCents,
-    responses: Array.isArray(responsesRes.data.responses)
-      ? responsesRes.data.responses
-      : [],
-  });
-}
-
-async function handleSend(
-  request: Request,
-  cfg: { baseUrl: string; gameId: string; apiKey: string },
-  auth: CallerAuth
-): Promise<Response> {
-  let body: { simulationId?: unknown; amountCents?: unknown };
-  try {
-    body = (await request.json()) as {
-      simulationId?: unknown;
-      amountCents?: unknown;
-    };
-  } catch {
-    return jsonResponse({ error: "Invalid JSON body" }, 400);
-  }
-
-  const amountCents =
-    typeof body.amountCents === "number" && Number.isFinite(body.amountCents)
-      ? Math.round(body.amountCents)
-      : 0;
-  if (amountCents <= 0) {
-    return jsonResponse({ error: "amountCents must be a positive integer" }, 400);
-  }
-
-  const targetUserId =
-    auth.type === "dev_fallback" ? auth.targetUserId : undefined;
-  const simParam =
-    typeof body.simulationId === "string" && body.simulationId.trim()
-      ? body.simulationId.trim()
-      : undefined;
-
-  // 1. Fetch recipients with no tag or tag-group constraints
-  const recipientsRes = await ggFetch<{
-    recipients?: Array<{ id: string; name?: string; displayName?: string }>;
-  }>(
-    cfg,
-    appendQuery("/recipients", {
-      simulationId: simParam,
-      targetUserId,
-      limit: "100",
-    }),
-    { method: "GET", auth }
-  );
-
-  if (!recipientsRes.ok) {
-    return jsonResponse(recipientsRes.data, recipientsRes.status);
-  }
-
-  const recipients = Array.isArray(recipientsRes.data.recipients)
-    ? recipientsRes.data.recipients
-    : [];
-  if (recipients.length === 0) {
-    return jsonResponse({ error: "No recipients available" }, 404);
-  }
-
-  const recipient = recipients[Math.floor(Math.random() * recipients.length)];
-  const idempotencyKey =
-    request.headers.get("Idempotency-Key")?.trim() || crypto.randomUUID();
-
-  // 2. Send transfer
-  const transferPayload: Record<string, unknown> = {
-    recipientId: recipient.id,
-    amountCents,
-  };
-  if (simParam) transferPayload.simulationId = simParam;
-  if (targetUserId) transferPayload.targetUserId = targetUserId;
-
-  const transferRes = await ggFetch<Record<string, unknown>>(cfg, "/transfers", {
-    method: "POST",
-    auth,
-    idempotencyKey,
-    body: transferPayload,
+  const upstreamRes = await fetch(url.toString(), {
+    method: options.method,
+    headers,
+    body: bodyStr,
   });
 
-  if (!transferRes.ok) {
-    return jsonResponse(transferRes.data, transferRes.status);
+  const text = await upstreamRes.text();
+  let parsed: unknown = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    parsed = { raw: text };
   }
 
-  // 3. Auto-advance simulation session so responses can arrive
-  if (simParam) {
-    const advanceBody: Record<string, unknown> = {};
-    if (targetUserId) advanceBody.targetUserId = targetUserId;
+  return jsonResponse(
+    {
+      ok: upstreamRes.ok,
+      status: upstreamRes.status,
+      upstream: {
+        method: options.method,
+        path: `${fullPath}${url.search}`,
+        authMode: options.authMode,
+      },
+      data: parsed,
+    },
+    upstreamRes.status
+  );
+}
 
-    await ggFetch(
-      cfg,
-      `/simulation/sessions/${encodeURIComponent(simParam)}/advance`,
+/**
+ * Verifies the player's JWT by calling GET /status on GG Arena with Bearer <jwt>,
+ * returning the verified userId. On localhost without a JWT, falls back to DEV_TARGET_USER_ID.
+ */
+async function resolveVerifiedTargetUserId(
+  request: Request,
+  env: Env
+): Promise<{ userId: string | null; errorResponse?: Response }> {
+  const bearerToken = getBearerToken(request);
+  if (bearerToken) {
+    const baseUrl = (env.GGARENA_API_BASE_URL || "").replace(/\/+$/, "");
+    const gameId = (env.GGARENA_GAME_ID || "").trim();
+    if (!baseUrl || !gameId) {
+      return { userId: null };
+    }
+    const res = await fetch(
+      `${baseUrl}/api/v1/game/${encodeURIComponent(gameId)}/status`,
       {
-        method: "POST",
-        auth,
-        idempotencyKey: `${idempotencyKey}-advance`,
-        body: advanceBody,
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${bearerToken}`,
+        },
       }
     );
+    if (!res.ok) {
+      const text = await res.text();
+      return {
+        userId: null,
+        errorResponse: jsonResponse(
+          {
+            ok: false,
+            status: res.status,
+            upstream: {
+              method: "GET",
+              path: `/api/v1/game/${gameId}/status`,
+              authMode: "Bearer JWT",
+            },
+            data: { error: "JWT_VERIFICATION_FAILED", detail: text },
+          },
+          res.status
+        ),
+      };
+    }
+    const payload = (await res.json()) as { userId?: string };
+    return { userId: payload.userId || null };
   }
 
-  // 4. Fetch updated wallet balance and responses
-  const [walletRes, responsesRes] = await Promise.all([
-    ggFetch<{ walletBalanceCents?: number }>(
-      cfg,
-      appendQuery("/wallets/me", {
-        simulationId: simParam,
-        targetUserId,
-        limit: "1",
-      }),
-      { method: "GET", auth }
-    ),
-    ggFetch<{ responses?: unknown[] }>(
-      cfg,
-      appendQuery("/responses", {
-        simulationId: simParam,
-        targetUserId,
-        limit: "100",
-      }),
-      { method: "GET", auth }
-    ),
-  ]);
+  if (isLocalHost(request) && env.DEV_TARGET_USER_ID?.trim()) {
+    return { userId: env.DEV_TARGET_USER_ID.trim() };
+  }
 
-  return jsonResponse({
-    recipient: {
-      id: recipient.id,
-      name: recipient.displayName ?? recipient.name ?? recipient.id,
-    },
-    amountCents,
-    transfer: transferRes.data,
-    remainingCents: walletRes.ok
-      ? Math.max(0, Math.round(walletRes.data.walletBalanceCents ?? 0))
-      : null,
-    responses:
-      responsesRes.ok && Array.isArray(responsesRes.data.responses)
-        ? responsesRes.data.responses
-        : [],
-  });
+  return { userId: null };
+}
+
+async function readJsonBody(request: Request): Promise<Record<string, unknown>> {
+  try {
+    const parsed = (await request.json()) as Record<string, unknown>;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url);
-    const { pathname } = url;
+    try {
+      const url = new URL(request.url);
+      const path = url.pathname;
+      const mode = (env.SIMULATION_MODE || "local").toLowerCase();
 
-    if (pathname === "/api/config" && request.method === "GET") {
-      const simulationMode: SimulationMode =
-        env.SIMULATION_MODE === "external" ? "external" : "local";
-      return jsonResponse({ simulationMode });
-    }
-
-    if (pathname.startsWith("/api/hello/")) {
-      const cfg = getRequiredExternalConfig(env);
-      if (!cfg.ok) {
-        return jsonResponse({ error: cfg.error }, 400);
+      if (path === "/api/config" && request.method === "GET") {
+        return jsonResponse({
+          simulationMode: mode === "external" ? "external" : "local",
+          gameId: env.GGARENA_GAME_ID || null,
+          apiBaseUrl: env.GGARENA_API_BASE_URL || null,
+          hasApiKey: Boolean(env.GGARENA_API_KEY?.trim()),
+        });
       }
 
-      const auth = resolveCallerAuth(request, env, url);
-      if (!auth) {
+      if (path.startsWith("/api/ggarena/")) {
+        const subPath = path.slice("/api/ggarena".length);
+        const bearerToken = getBearerToken(request);
+        const devUserId = isLocalHost(request)
+          ? env.DEV_TARGET_USER_ID?.trim() || null
+          : null;
+        const idempotencyKey =
+          request.headers.get("Idempotency-Key")?.trim() || null;
+
+        // Server-Only (X-API-Key) endpoints
+        if (subPath === "/sandbox/buckets" && request.method === "GET") {
+          return callUpstream(env, {
+            method: "GET",
+            upstreamPath: "/sandbox/buckets",
+            authMode: "X-API-Key",
+          });
+        }
+
+        if (
+          (subPath === "/wallets/mint" || subPath === "/wallets/grants") &&
+          request.method === "POST"
+        ) {
+          const { userId, errorResponse } = await resolveVerifiedTargetUserId(
+            request,
+            env
+          );
+          if (errorResponse) return errorResponse;
+          const body = await readJsonBody(request);
+          if (userId && !body.targetUserId) {
+            body.targetUserId = userId;
+          }
+          return callUpstream(env, {
+            method: "POST",
+            upstreamPath: subPath,
+            authMode: "X-API-Key",
+            idempotencyKey: idempotencyKey || crypto.randomUUID(),
+            body,
+          });
+        }
+
+        // Player-scoped endpoints: forward Bearer JWT (or fallback to X-API-Key + DEV_TARGET_USER_ID on localhost)
+        const useJwt = Boolean(bearerToken);
+        const authMode: AuthMode = useJwt ? "Bearer JWT" : "X-API-Key";
+        const query: Record<string, string | undefined> = {};
+        url.searchParams.forEach((v, k) => {
+          query[k] = v;
+        });
+        if (!useJwt && devUserId && request.method === "GET") {
+          query.targetUserId = devUserId;
+        }
+
+        let body: Record<string, unknown> | undefined;
+        if (request.method === "POST") {
+          body = await readJsonBody(request);
+          if (!useJwt && devUserId && !body.targetUserId) {
+            body.targetUserId = devUserId;
+          }
+        }
+
+        // Allowlist of player-scoped developer-queryable endpoints
+        const allowedGet =
+          subPath === "/status" ||
+          subPath === "/wallets/me" ||
+          subPath === "/tags" ||
+          subPath === "/recipients" ||
+          subPath === "/transfers" ||
+          subPath === "/responses" ||
+          /^\/simulation\/sessions\/[^/]+$/.test(subPath);
+
+        const allowedPost =
+          subPath === "/transfers" ||
+          subPath === "/simulation/sessions" ||
+          /^\/simulation\/sessions\/[^/]+\/(advance|end)$/.test(subPath);
+
+        if (
+          (request.method === "GET" && allowedGet) ||
+          (request.method === "POST" && allowedPost)
+        ) {
+          return callUpstream(env, {
+            method: request.method,
+            upstreamPath: subPath,
+            authMode,
+            bearerToken,
+            idempotencyKey:
+              request.method === "POST"
+                ? idempotencyKey || crypto.randomUUID()
+                : null,
+            query,
+            body,
+          });
+        }
+
         return jsonResponse(
-          { error: "Missing GG Arena player session token", code: "UNAUTHORIZED" },
-          401
+          { error: "NOT_FOUND", message: `Unknown API route: ${subPath}` },
+          404
         );
       }
 
-      if (pathname === "/api/hello/init" && request.method === "POST") {
-        return handleInit(request, cfg, auth);
-      }
-
-      if (pathname === "/api/hello/send" && request.method === "POST") {
-        return handleSend(request, cfg, auth);
-      }
-
-      return jsonResponse({ error: "Not found" }, 404);
+      return env.ASSETS.fetch(request);
+    } catch (err) {
+      console.error("[worker] Unhandled error:", err);
+      return jsonResponse(
+        {
+          ok: false,
+          status: 500,
+          data: {
+            error: "INTERNAL_ERROR",
+            message: err instanceof Error ? err.message : String(err),
+          },
+        },
+        500
+      );
     }
-
-    return env.ASSETS.fetch(request);
   },
 };

@@ -1,89 +1,68 @@
-# GG Arena Hello World (Starter Template)
+# GG Arena API Starter & Live Console (`ggarena-hello-world`)
 
-A minimal starter template for building games on the **GG Arena** platform using **React + TypeScript + Tailwind CSS** and **Cloudflare Workers**.
+A minimal, instructive **React + TypeScript + Tailwind CSS + Cloudflare Workers** starter template that demonstrates every developer-queryable endpoint on the **GG Arena** platform.
 
-Use this repo to verify your GG Arena integration end-to-end, then customize the UI and Worker routes to build your own game.
+Rather than a finished game, this repo is an interactive **API Walkthrough + Live API Inspector** designed to help you understand GG Arena's **Backend-First** integration model in minutes—and then replace `src/App.tsx` with your own game.
 
-## What This Template Demonstrates
-- **Player Auth:** Reads the player's JWT passed by the GG Arena iframe (`#ggarena_token=...` or `GGARENA_INIT` `postMessage`) and displays their username.
-- **Daily Spend Progress:** Fetches the player's wallet balance and transfers to display a vertical progress bar toward their daily spend goal.
-- **Transfers & Responses:** Clicking **"Send it!"** picks a random amount (5%–20% of the daily pool, clamped on the final click), sends a transfer to a random recipient, checks for new recipient responses, prepends updates to the activity log, and opens a celebration video modal.
-- **Integer USD Cents Convention:** All GG Arena API requests/responses and internal state use integer USD cents (`amountCents`, `walletBalanceCents`, `balanceAfterCents`, etc., e.g. `10000` for `$100.00`), formatted to `$X.XX` only when rendering UI text.
-- **Local vs. External Modes:** Develop UI changes offline in `local` mode, or connect to GG Arena in `external` mode through the Cloudflare Worker proxy (keeping your API key strictly server-side).
+> **Important: Create a Game on GG Arena First**
+>
+> You can explore the UI offline immediately using `local` mock mode (`npm run dev`). To connect to a real GG Arena environment (`dev.ggarena.atavius.org` or `ggarena.atavius.org`), you must **create/register a game in the GG Arena Developer Dashboard** to obtain your **`GGARENA_GAME_ID`** and **`GGARENA_API_KEY`**.
 
 ---
 
-## Prerequisites
-- [Node.js](https://nodejs.org/) 18+
-- A [Cloudflare](https://dash.cloudflare.com/) account and the [Wrangler CLI](https://developers.cloudflare.com/workers/wrangler/) (`npx wrangler`)
-- A registered game on **GG Arena** (for your `GGARENA_GAME_ID` and developer `GGARENA_API_KEY`)
+## Architecture: Backend-First (`src/worker.ts`)
+
+GG Arena embeds your app in an `<iframe>` and delivers a short-lived **Player Session JWT** (`postMessage` / `#ggarena_token`). Your frontend sends requests to your own Cloudflare Worker (`/api/ggarena/*`):
+
+1. **Player-Scoped Endpoints** (`GET /status`, `GET /wallets/me`, `GET /tags`, `GET /recipients`, `POST /transfers`, `GET /transfers`, `GET /responses`, `/simulation/sessions/*`):
+   - `src/worker.ts` forwards `Authorization: Bearer <jwt>` to GG Arena so GG Arena cryptographically verifies the player's JWT signature.
+2. **Advanced · Backend-Only Endpoints** (`POST /wallets/mint`, `POST /wallets/grants`, `GET /sandbox/buckets`):
+   - `src/worker.ts` verifies the player's JWT via `GET /status` and calls GG Arena using your secret `X-API-Key` header (kept strictly server-side).
+
+### Monetary Convention (Integer USD Cents)
+All GG Arena API requests and responses use **integer USD cents** (`amountCents`, `walletBalanceCents`, `dailyLivePoolLimitCents`, etc., e.g. `500` = `$5.00`) with `currency: "USD"`, formatted to `$X.XX` only at the UI edge.
 
 ---
 
-## 1. Quick Start (Local UI Mode)
+## 1. Quick Start (Local Mock Mode)
 
-To run the app immediately in the browser with mocked recipients and a `$100` mock pool (no GG Arena credentials required):
+Run the app immediately in the browser with stateful offline mocks (no GG Arena credentials required):
 
 ```bash
 npm install
 npm run dev
 ```
 
-Open the local Vite URL printed in your terminal (e.g., `http://localhost:5173`).
+Open the local Vite URL printed in your terminal (e.g. `http://localhost:5173`) and click through every endpoint in the Live API Inspector.
 
 ---
 
-## 2. Connecting to GG Arena Locally (`external` mode)
+## 2. Connecting to GG Arena (`external` Mode)
 
-When running in `external` mode, the frontend calls your Cloudflare Worker (`/api/hello/*`), which proxies requests to the GG Arena API using the player's JWT and your server-side `GGARENA_API_KEY`.
-
-### Essential Environment Variables
-
-| Variable | Where to Set | Required | Description |
-| --- | --- | --- | --- |
-| `SIMULATION_MODE` | `wrangler.toml` / `.dev.vars` | Yes | `"external"` to connect to GG Arena, or `"local"` for offline browser mocks. |
-| `GGARENA_API_BASE_URL` | `wrangler.toml` / `.dev.vars` | Yes (`external`) | Base URL of the GG Arena platform (e.g., `https://ggarena.atavius.org` or `http://localhost:8787`). |
-| `GGARENA_GAME_ID` | `wrangler.toml` / `.dev.vars` | Yes (`external`) | Your game's ID from the GG Arena developer dashboard. |
-| `GGARENA_API_KEY` | `.dev.vars` (local) / `wrangler secret` (prod) | Yes (`external`) | Your GG Arena developer API key. **Never commit this to git.** |
-| `DEV_TARGET_USER_ID` | `.dev.vars` (local only) | No | Optional localhost-only user ID fallback for testing outside the GG Arena iframe. |
-
-*(Note: Whether a player runs in **simulator**, **sandbox**, or **live** mode is controlled by their user permissions in GG Arena—no separate mode variable is needed here.)*
-
-### Run Locally with Wrangler
-
-1. Copy the example env file and fill in your `GGARENA_GAME_ID` and `GGARENA_API_KEY`:
+1. **Register a game** in the GG Arena Developer Dashboard to get your `GGARENA_GAME_ID` and `GGARENA_API_KEY`.
+2. Copy the example env file and fill in your credentials:
    ```bash
    cp .dev.vars.example .dev.vars
    ```
-2. Build the frontend bundle:
+   Set `SIMULATION_MODE = "external"`, `GGARENA_API_BASE_URL` (e.g. `https://dev.ggarena.atavius.org` or `http://localhost:8787`), `GGARENA_GAME_ID`, and `GGARENA_API_KEY`.
+3. Build and start the Cloudflare Worker locally:
    ```bash
    npm run build
-   ```
-3. Start the Cloudflare Worker locally (use a port like `8788` so it doesn't collide if GG Arena is running locally on `8787`):
-   ```bash
    npx wrangler dev --port 8788
    ```
-4. Point your GG Arena game's local iframe URL to `http://localhost:8788` (or open it directly if you configured `DEV_TARGET_USER_ID` in `.dev.vars`).
+4. Launch your game from GG Arena (`/play/<your-slug>`) or set `DEV_TARGET_USER_ID` in `.dev.vars` for localhost testing outside the iframe.
 
 ---
 
 ## 3. Deploying to Cloudflare Workers
 
-1. **Configure `wrangler.toml`:**
-   - Set `name` to your Worker name.
-   - Set `GGARENA_GAME_ID` and `GGARENA_API_BASE_URL` under `[vars]`.
-   - Update `[[routes]]` with your custom domain (or remove `[[routes]]` to deploy to your default `*.workers.dev` URL).
-2. **Allow iframe embedding:**
-   - Verify `public/_headers` includes your GG Arena host in `Content-Security-Policy: frame-ancestors ...`.
-3. **Authenticate Wrangler (first time only):**
-   ```bash
-   npx wrangler login
-   ```
-4. **Set your GG Arena API key as a Cloudflare Worker secret:**
+1. Configure `name`, `GGARENA_GAME_ID`, and `GGARENA_API_BASE_URL` in `wrangler.toml`.
+2. Verify `public/_headers` includes your GG Arena host(s) in `Content-Security-Policy: frame-ancestors ...`.
+3. Store your API key as a Cloudflare Worker secret (never commit it to git):
    ```bash
    npx wrangler secret put GGARENA_API_KEY
    ```
-5. **Build and deploy:**
+4. Build and deploy:
    ```bash
    npm run build
    npx wrangler deploy
@@ -91,12 +70,10 @@ When running in `external` mode, the frontend calls your Cloudflare Worker (`/ap
 
 ---
 
-## Project Structure (Where to Customize)
+## Project Structure
 
-- `src/App.tsx` — Main game UI (player header, vertical progress bar, **"Send it!"** button, activity/response log).
-- `src/components/VideoModal.tsx` — Popup modal shown when **"Send it!"** is clicked.
-- `src/lib/helloAdapter.ts` — Switches between `local` mocks and `external` `/api/hello/*` calls.
-- `src/lib/ggarenaAuth.ts` — Extracts and stores the GG Arena player JWT and username.
-- `src/worker.ts` — Cloudflare Worker serving static assets and `/api/config`, `/api/hello/init`, and `/api/hello/send`.
-- `wrangler.toml` — Cloudflare Workers configuration and non-secret runtime vars.
-- `public/_headers` — Security headers, including `frame-ancestors` for the GG Arena iframe.
+- `src/worker.ts` — Backend-First Cloudflare Worker proxying `/api/ggarena/*` (forwarding Player JWTs and keeping `X-API-Key` server-side).
+- `src/lib/ggarenaAuth.ts` — Captures and decodes the GG Arena iframe Player Session JWT (`postMessage` / `#ggarena_token`).
+- `src/lib/apiClient.ts` — Switches between `local` mocks and `external` `/api/ggarena/*` calls.
+- `src/App.tsx` — Interactive 5-step API Walkthrough, Advanced `X-API-Key` section (including `/sandbox/buckets` mathematical model), and Live API Inspector. Replace this file when you're ready to build your own game.
+- `public/_headers` — Security headers including `frame-ancestors` for GG Arena iframe embedding.
