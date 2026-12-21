@@ -1,0 +1,10 @@
+# Copy this file to .dev.vars for local Cloudflare Workers development.
+# Never commit .dev.vars with real secrets.
+
+SIMULATION_MODE=external
+GGARENA_API_BASE_URL=https://ggarena.atavius.org
+GGARENA_GAME_ID=your_game_id_here
+GGARENA_API_KEY=your_developer_api_key_here
+
+# Optional: localhost-only fallback for standalone testing outside the GG Arena iframe
+DEV_TARGET_USER_ID=your_local_user_id_here
