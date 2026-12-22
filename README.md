@@ -1,3 +1,5 @@
+Developers: Read through our [GAME_DEVELOPERS.md](./GAME_DEVELOPERS.md) walkthrough here.
+
 # GG Arena API Starter & Live Console (`ggarena-hello-world`)
 
 A minimal, instructive **React + TypeScript + Tailwind CSS + Cloudflare Workers** starter template that demonstrates every developer-queryable endpoint on the **GG Arena** platform.

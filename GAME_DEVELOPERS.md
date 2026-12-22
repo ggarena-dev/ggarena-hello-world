@@ -266,12 +266,15 @@ When your testing is complete:
 
 The shared sandbox uses a single `'default'` dataset (4 regions × 4 tags × 5 recipients = 16 buckets / 80 recipients), where each bucket has its own sampled `(k, x0, noiseSigma, responseProb, responseDecay)`.
 
-Developer backends (authenticated with `X-API-Key`) can fetch these bucket-level parameters:
+Developer backends (authenticated with `X-API-Key`) can fetch these bucket-level parameters in **Sandbox** or **Simulation** mode:
 
 ```http
 GET /api/v1/game/:gameId/sandbox/buckets
+GET /api/v1/game/:gameId/simulation/sessions/:simulationId/buckets
 X-API-Key: <developer_api_key>
 ```
+
+> **Per-Bucket Simulation Overrides:** When creating a simulation session via `POST /api/v1/game/:gameId/simulation/sessions`, you may also pass an optional `bucketOverrides` array (`[{ tagNames: ["R01-NORTH", "FOOD"], noiseSigma, responseProb, responseDecay }]`) to assign custom friction tiers per bucket.
 
 **Response (`200 OK`):**
 ```json
